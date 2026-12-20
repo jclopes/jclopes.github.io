@@ -1,0 +1,72 @@
+winex11.drv: keep JUCE style popup menus unmanaged
+
+JUCE plugins and apps (like Arturia MiniFreak V) create their popup menus,
+tooltips and drop shadows as WS_POPUP | WS_SYSMENU windows with
+WS_EX_TOOLWINDOW. Because of WS_SYSMENU, Wine hands them to the window
+manager as normal windows. On Wayland desktops (seen on sway and GNOME) the
+compositor then centres them on the screen and gives them focus, and JUCE
+closes the menu right away because it thinks it lost focus.
+
+This patch keeps frameless tool window popups unmanaged, so they show up
+exactly where the app puts them, and marks them as utility windows so the
+compositor doesn't give them focus.
+
+Made against Wine 11.23. Apply from the Wine source root with: patch -p1
+
+Unofficial patch, made with the help of Claude (an AI assistant). It is not
+from the Wine project and Wine doesn't accept AI written code, so use it at
+your own risk. Same license as Wine: LGPL-2.1-or-later.
+
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -431,6 +431,23 @@
+ 
+ 
+ /***********************************************************************
++ *		is_frameless_tool_popup
++ *
++ * Popups with no caption and no frame that are kept off the taskbar
++ * (WS_EX_TOOLWINDOW without WS_EX_APPWINDOW). Toolkits such as JUCE create
++ * their menus, tooltips and drop shadows this way, with WS_SYSMENU set.
++ * They must stay exactly where the application puts them and must not take
++ * the focus, so they are left unmanaged and typed as utility windows.
++ */
++static BOOL is_frameless_tool_popup( DWORD style, DWORD ex_style )
++{
++    if ((style & (WS_CHILD|WS_POPUP)) != WS_POPUP) return FALSE;
++    if ((style & WS_CAPTION) == WS_CAPTION || (style & WS_THICKFRAME)) return FALSE;
++    return (ex_style & (WS_EX_TOOLWINDOW|WS_EX_APPWINDOW)) == WS_EX_TOOLWINDOW;
++}
++
++
++/***********************************************************************
+  *		is_window_managed
+  *
+  * Check if a given window should be managed
+@@ -453,8 +470,10 @@
+     if (style & WS_THICKFRAME) return TRUE;
+     if (style & WS_POPUP)
+     {
+-        /* popup with sysmenu == caption are managed */
+-        if (style & WS_SYSMENU) return TRUE;
++        /* popup with sysmenu == caption are managed, except frameless tool popups */
++        if ((style & WS_SYSMENU) &&
++            !is_frameless_tool_popup( style, NtUserGetWindowLongW( hwnd, GWL_EXSTYLE ) ))
++            return TRUE;
+         /* full-screen popup windows are managed */
+         if (fullscreen) return TRUE;
+     }
+@@ -1118,8 +1137,12 @@
+     /* Only use dialog type for owned popups. Metacity allows making fullscreen
+      * only normal windows, and doesn't handle correctly TRANSIENT_FOR hint for
+      * dialogs owned by fullscreen windows.
++     * Frameless tool popups (menus, tooltips, shadows) are utility windows, so that
++     * window managers such as wlroots-based compositors don't focus them on map.
+      */
+-    if (((style & WS_POPUP) || (ex_style & WS_EX_DLGMODALFRAME)) && owner)
++    if (is_frameless_tool_popup( style, ex_style ))
++        window_set_net_wm_window_type( data, XATOM__NET_WM_WINDOW_TYPE_UTILITY );
++    else if (((style & WS_POPUP) || (ex_style & WS_EX_DLGMODALFRAME)) && owner)
+         window_set_net_wm_window_type( data, XATOM__NET_WM_WINDOW_TYPE_DIALOG );
+     else
+         window_set_net_wm_window_type( data, XATOM__NET_WM_WINDOW_TYPE_NORMAL );

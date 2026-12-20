@@ -1,0 +1,67 @@
+winex11.drv: don't clip ARGB layered windows with an alpha shape
+
+For layered windows with per pixel alpha (like the drop shadows of JUCE
+menus) Wine cuts out the fully transparent pixels with an X bounding shape.
+Some compositors ignore bounding shapes for XWayland windows (seen on sway),
+so the cut out pixels show whatever was left in them, which looks like a
+black and white frame around the menu.
+
+When the window already has an alpha channel (ARGB visual) the shape isn't
+needed. This patch draws all pixels instead, and clears the fully
+transparent ones so no stray colors show through.
+
+Side effect: fully transparent parts of such windows are no longer click
+through. Not a problem for MiniFreak V (its shadows are click through
+anyway) but could matter for apps with oddly shaped windows.
+
+Made against Wine 11.23. Apply from the Wine source root with: patch -p1
+
+Unofficial patch, made with the help of Claude (an AI assistant). It is not
+from the Wine project and Wine doesn't accept AI written code, so use it at
+your own risk. Same license as Wine: LGPL-2.1-or-later.
+
+--- a/dlls/winex11.drv/bitblt.c
++++ b/dlls/winex11.drv/bitblt.c
+@@ -1589,6 +1589,7 @@
+     GC                    gc;
+     struct x11drv_image  *image;
+     BOOL                  byteswap;
++    BOOL                  use_alpha;  /* the X window has an alpha channel (ARGB visual) */
+ };
+ 
+ static struct x11drv_window_surface *get_x11_surface( struct window_surface *surface )
+@@ -1829,6 +1830,26 @@
+                 ptr[x] |= alpha_bits;
+     }
+ 
++    /* With an ARGB visual, per-pixel alpha already makes the transparent pixels invisible.
++     * Draw every pixel instead of clipping with a bounding shape derived from the alpha:
++     * some compositors (e.g. wlroots-based ones with XWayland) ignore bounding shapes and
++     * would show stale contents there. Also clear fully transparent pixels, so that stray
++     * colors in them can't show through premultiplied blending.
++     */
++    if (surface->use_alpha && !surface->byteswap && ximage->bits_per_pixel == 32 &&
++        alpha_mask == 0xff000000 && !window_surface->shape_region &&
++        window_surface->color_key == CLR_INVALID)
++    {
++        int x, y, stride = ximage->bytes_per_line / sizeof(ULONG);
++        ULONG *ptr = (ULONG *)ximage->data + dirty->top * stride;
++
++        for (y = dirty->top; y < dirty->bottom; y++, ptr += stride)
++            for (x = dirty->left; x < dirty->right; x++)
++                if (!(ptr[x] & 0xff000000)) ptr[x] = 0;
++
++        shape_bits = NULL;  /* no bounding shape, rely on the alpha channel */
++    }
++
+     if (shape_changed)
+     {
+ #ifdef HAVE_LIBXSHAPE
+@@ -1943,6 +1964,7 @@
+         surface = get_x11_surface( window_surface );
+         surface->image = image;
+         surface->byteswap = byteswap;
++        surface->use_alpha = use_alpha;
+         surface->window = window;
+         surface->gc = XCreateGC( gdi_display, window, 0, NULL );
+         XSetSubwindowMode( gdi_display, surface->gc, IncludeInferiors );
